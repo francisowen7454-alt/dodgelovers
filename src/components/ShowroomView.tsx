@@ -187,6 +187,20 @@ export function ShowroomView({
                 >
                   Explore Lineup
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const el = document.getElementById('engine-audio-deck');
+                    if (el) {
+                      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    } else {
+                      reelsRef.current?.scrollIntoView({ behavior: 'smooth' });
+                    }
+                  }}
+                  className="text-sm font-medium text-zinc-300 hover:text-white border-b border-white/25 hover:border-white pb-0.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Engine Sounds
+                </button>
               </div>
             </div>
 

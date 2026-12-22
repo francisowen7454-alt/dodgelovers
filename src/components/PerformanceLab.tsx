@@ -1,8 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, ChevronLeft, ChevronRight, Gauge, Pause, Play, RotateCcw, Volume2, VolumeX } from 'lucide-react';
-import { LINEUP_SHOWCASE } from '../data/dodgeCatalog';
+import {
+  ArrowRight,
+  ChevronLeft,
+  ChevronRight,
+  Flame,
+  Gauge,
+  Pause,
+  Play,
+  Repeat,
+  RotateCcw,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import type { VehicleFamily } from '../types/dodge';
-import { engineAudio, type EngineProfileId } from '../utils/engineAudio';
+import {
+  ENGINE_TRACKS,
+  engineAudio,
+  evaluateTrackAtTime,
+  type EngineProfileId,
+} from '../utils/engineAudio';
 
 interface ReelItem {
   id: string;
@@ -96,18 +114,6 @@ const SRT_REELS: ReelItem[] = [
   },
 ];
 
-const ENGINE_PROFILES: {
-  id: EngineProfileId;
-  name: string;
-  spec: string;
-  redline: number;
-  maxBoost: number;
-}[] = [
-  { id: 'demon170', name: 'Demon 170', spec: '6.2L E85 Supercharged V8', redline: 6500, maxBoost: 21.3 },
-  { id: 'hellcat', name: 'SRT Hellcat', spec: '6.2L Supercharged HEMI V8', redline: 6200, maxBoost: 11.6 },
-  { id: 'viper', name: 'Viper ACR', spec: '8.4L Naturally Aspirated V10', redline: 6400, maxBoost: 0 },
-];
-
 const DRAG_CANDIDATES = [
   { id: 'demon-170', name: 'Challenger Demon 170', quarter: 8.91, trap: 151.2, image: '/assets/cars/demon-170-gray.webp', color: '#E11D38' },
   { id: 'charger-redeye', name: 'Charger Redeye WB', quarter: 10.6, trap: 129.0, image: '/assets/cars/charger-redeye-red.webp', color: '#FAFAFA' },
@@ -116,6 +122,13 @@ const DRAG_CANDIDATES = [
   { id: 'durango-hellcat', name: 'Durango SRT Hellcat', quarter: 11.5, trap: 118.0, image: '/assets/cars/durango-purple.webp', color: '#3B82F6' },
   { id: 'scat-pack', name: 'Challenger R/T Scat Pack', quarter: 12.4, trap: 114.5, image: '/assets/cars/challenger-red.webp', color: '#F97316' },
 ];
+
+function formatAudioTime(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
 
 interface PerformanceLabProps {
   onOpenConfigurator: (family?: VehicleFamily, trimId?: string, paintId?: string) => void;
@@ -128,14 +141,32 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
   const theaterVideoRef = useRef<HTMLVideoElement | null>(null);
   const activeReel = SRT_REELS[activeReelIndex];
 
-  // Engine audio simulator state
-  const [engineOn, setEngineOn] = useState(false);
-  const [engineProfile, setEngineProfile] = useState<EngineProfileId>('demon170');
-  const [rpm, setRpm] = useState(800);
+  // Engine & Exhaust Sound Simulator state
+  const [trackIndex, setTrackIndex] = useState(1); // default: Hellcat Whine
+  const [isPlayingAudio, setIsPlayingAudio] = useState(false);
+  const [isLooping, setIsLooping] = useState(true);
+  const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(0.75);
+  const [trackTime, setTrackTime] = useState(0);
   const [revving, setRevving] = useState(false);
-  const rpmRef = useRef(800);
+
+  const [telemetry, setTelemetry] = useState({
+    rpm: 0,
+    boostPsi: 0,
+    gear: 1,
+    decibels: 0,
+    phaseLabel: 'Standby',
+  });
+
+  const activeTrack = ENGINE_TRACKS[trackIndex];
+  const activeProfileId: EngineProfileId = activeTrack.id;
+
+  const trackTimeRef = useRef(0);
   const revvingRef = useRef(false);
-  const profileObj = ENGINE_PROFILES.find((p) => p.id === engineProfile) ?? ENGINE_PROFILES[0];
+  const manualRpmRef = useRef(820);
+  const loopRef = useRef(isLooping);
+  const prevGearRef = useRef(1);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   // Quarter-mile drag comparator state
   const [laneAId, setLaneAId] = useState('demon-170');
@@ -151,37 +182,141 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
     revvingRef.current = revving;
   }, [revving]);
 
-  // Smooth RPM loop synced to Web Audio API
   useEffect(() => {
-    if (!engineOn) {
-      setRpm(0);
-      rpmRef.current = 0;
+    loopRef.current = isLooping;
+  }, [isLooping]);
+
+  useEffect(() => {
+    engineAudio.setVolume(volume);
+  }, [volume]);
+
+  useEffect(() => {
+    engineAudio.setMuted(isMuted);
+  }, [isMuted]);
+
+  // Audio playback loop + live canvas spectrum visualizer
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx2d = canvas?.getContext('2d') ?? null;
+    const freqBins = new Uint8Array(new ArrayBuffer(128));
+
+    const drawIdleBars = () => {
+      if (!canvas || !ctx2d) return;
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx2d.clearRect(0, 0, w, h);
+      const count = 44;
+      const gap = 3;
+      const barW = (w - gap * (count - 1)) / count;
+      for (let i = 0; i < count; i++) {
+        const barH = 3;
+        ctx2d.fillStyle = 'rgba(255,255,255,0.14)';
+        ctx2d.fillRect(i * (barW + gap), h - barH, barW, barH);
+      }
+    };
+
+    if (!isPlayingAudio) {
+      drawIdleBars();
+      setTelemetry({
+        rpm: 0,
+        boostPsi: 0,
+        gear: 1,
+        decibels: 0,
+        phaseLabel: 'Standby',
+      });
       return;
     }
 
     let rafId = 0;
     let last = performance.now();
 
-    const tick = (now: number) => {
+    const frame = (now: number) => {
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
-      const idleRpm = engineProfile === 'viper' ? 880 : engineProfile === 'demon170' ? 760 : 810;
-      const jitter = Math.sin(now / 70) * 18;
-      const target = revvingRef.current ? profileObj.redline : idleRpm + jitter;
-      const speed = revvingRef.current ? 4.8 : 3.2;
 
-      rpmRef.current += (target - rpmRef.current) * Math.min(1, dt * speed);
-      const rounded = Math.round(rpmRef.current);
-      setRpm(rounded);
-      engineAudio.update(rounded);
-      rafId = requestAnimationFrame(tick);
+      let rpm = activeTrack.idleRpm;
+      let boostPsi = 0;
+      let gear = 1;
+      let decibels = 76;
+      let phaseLabel = 'Idle';
+      let throttle = 0.08;
+
+      if (revvingRef.current) {
+        // Manual redline throttle override
+        const target = activeTrack.redline;
+        manualRpmRef.current += (target - manualRpmRef.current) * Math.min(1, dt * 5.2);
+        rpm = Math.round(manualRpmRef.current);
+        const ratio = Math.max(0, Math.min(1, (rpm - activeTrack.idleRpm) / (activeTrack.redline - activeTrack.idleRpm)));
+        boostPsi = ratio * activeTrack.maxBoostPsi;
+        throttle = 1.0;
+        gear = Math.max(1, prevGearRef.current);
+        decibels = Math.round(86 + ratio * (activeTrack.peakDb - 86));
+        phaseLabel = 'Manual Redline Hold';
+      } else {
+        trackTimeRef.current += dt;
+        if (trackTimeRef.current >= activeTrack.durationSec) {
+          if (loopRef.current) {
+            trackTimeRef.current = 0;
+          } else {
+            trackTimeRef.current = activeTrack.durationSec;
+            setTrackTime(activeTrack.durationSec);
+            engineAudio.stop();
+            setIsPlayingAudio(false);
+            return;
+          }
+        }
+
+        const evalFrame = evaluateTrackAtTime(activeTrack, trackTimeRef.current);
+        rpm = evalFrame.rpm;
+        manualRpmRef.current = rpm;
+        boostPsi = evalFrame.boostPsi;
+        gear = evalFrame.gear;
+        decibels = evalFrame.decibels;
+        phaseLabel = evalFrame.phaseLabel;
+        throttle = evalFrame.throttle;
+
+        // Trigger combustion crack on hard upshift or launch onset
+        if (
+          gear > prevGearRef.current ||
+          (activeTrack.id === 'demon_roar' && phaseLabel === 'Drag Radial Launch' && Math.abs(trackTimeRef.current - 3.0) < 0.08)
+        ) {
+          engineAudio.triggerExhaustCrack();
+        }
+        prevGearRef.current = gear;
+        setTrackTime(trackTimeRef.current);
+      }
+
+      engineAudio.update(rpm, throttle);
+      setTelemetry({ rpm, boostPsi, gear, decibels, phaseLabel });
+
+      // Draw real Web Audio spectrum bars
+      if (canvas && ctx2d) {
+        const w = canvas.width;
+        const h = canvas.height;
+        ctx2d.clearRect(0, 0, w, h);
+        const hasData = engineAudio.getFrequencyData(freqBins);
+        const count = 44;
+        const gap = 3;
+        const barW = (w - gap * (count - 1)) / count;
+
+        for (let i = 0; i < count; i++) {
+          const binIdx = Math.min(freqBins.length - 1, Math.floor(i * 1.45));
+          const mag = hasData ? freqBins[binIdx] / 255 : 0.06;
+          const boosted = Math.max(0.05, Math.min(1, mag * 1.18));
+          const barH = Math.max(3, boosted * (h - 6));
+          const hot = i > count * 0.62 || boosted > 0.72;
+          ctx2d.fillStyle = hot ? '#E11D38' : '#E4E4E7';
+          ctx2d.fillRect(i * (barW + gap), h - barH, barW, barH);
+        }
+      }
+
+      rafId = requestAnimationFrame(frame);
     };
 
-    rafId = requestAnimationFrame(tick);
+    rafId = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(rafId);
-  }, [engineOn, engineProfile, profileObj.redline]);
+  }, [isPlayingAudio, activeTrack]);
 
-  // Stop Web Audio cleanly on unmount
   useEffect(() => {
     return () => {
       engineAudio.stop();
@@ -194,8 +329,6 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
     const maxTime = Math.max(laneA.quarter, laneB.quarter);
     const startTime = performance.now();
     let rafId = 0;
-
-    // 2.6x speed playback so a 10.6s pass runs crisply in ~4.1s
     const speedFactor = 2.6;
 
     const frame = (now: number) => {
@@ -214,21 +347,65 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
     return () => cancelAnimationFrame(rafId);
   }, [raceRunning, laneA.quarter, laneB.quarter]);
 
-  const toggleEngine = () => {
-    if (engineOn) {
+  const togglePlayAudio = () => {
+    if (isPlayingAudio) {
       setRevving(false);
       engineAudio.stop();
-      setEngineOn(false);
+      setIsPlayingAudio(false);
     } else {
-      rpmRef.current = 900;
-      engineAudio.start(engineProfile);
-      setEngineOn(true);
+      if (trackTimeRef.current >= activeTrack.durationSec - 0.1) {
+        trackTimeRef.current = 0;
+        setTrackTime(0);
+      }
+      prevGearRef.current = 1;
+      engineAudio.setVolume(volume);
+      engineAudio.setMuted(isMuted);
+      engineAudio.start(activeProfileId);
+      setIsPlayingAudio(true);
     }
   };
 
-  const handleSelectProfile = (id: EngineProfileId) => {
-    setEngineProfile(id);
-    engineAudio.setProfile(id);
+  const selectTrack = (nextIndex: number, autoStart = false) => {
+    const wrapped = (nextIndex + ENGINE_TRACKS.length) % ENGINE_TRACKS.length;
+    const targetTrack = ENGINE_TRACKS[wrapped];
+    setTrackIndex(wrapped);
+    trackTimeRef.current = 0;
+    setTrackTime(0);
+    prevGearRef.current = 1;
+    engineAudio.setProfile(targetTrack.id);
+    if (autoStart || isPlayingAudio) {
+      engineAudio.setVolume(volume);
+      engineAudio.setMuted(isMuted);
+      engineAudio.start(targetTrack.id);
+      setIsPlayingAudio(true);
+    }
+  };
+
+  const handleSeek = (value: number) => {
+    trackTimeRef.current = value;
+    setTrackTime(value);
+    const snap = evaluateTrackAtTime(activeTrack, value);
+    manualRpmRef.current = snap.rpm;
+    prevGearRef.current = snap.gear;
+    setTelemetry({
+      rpm: isPlayingAudio ? snap.rpm : 0,
+      boostPsi: isPlayingAudio ? snap.boostPsi : 0,
+      gear: snap.gear,
+      decibels: isPlayingAudio ? snap.decibels : 0,
+      phaseLabel: isPlayingAudio ? snap.phaseLabel : 'Ready',
+    });
+  };
+
+  const handleTriggerLaunchCrack = () => {
+    if (!isPlayingAudio) {
+      engineAudio.setVolume(volume);
+      engineAudio.setMuted(isMuted);
+      engineAudio.start(activeProfileId);
+      setIsPlayingAudio(true);
+    }
+    trackTimeRef.current = activeTrack.id === 'demon_roar' ? 2.9 : 4.2;
+    setTrackTime(trackTimeRef.current);
+    engineAudio.triggerExhaustCrack();
   };
 
   const toggleTheaterPlay = () => {
@@ -254,16 +431,12 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
     setRaceRunning(true);
   };
 
-  // Tachometer SVG math
-  const rpmPct = engineOn ? Math.min(1, rpm / profileObj.redline) : 0;
-  const currentBoost =
-    engineOn && profileObj.maxBoost > 0
-      ? Math.max(0, ((rpm - 1100) / (profileObj.redline - 1100)) * profileObj.maxBoost)
-      : 0;
-  const arcTotal = 251; // circumference slice for 240 deg arc
+  // Tachometer arc math
+  const rpmPct = isPlayingAudio ? Math.min(1, telemetry.rpm / activeTrack.redline) : 0;
+  const arcTotal = 251;
   const arcOffset = arcTotal - arcTotal * rpmPct;
 
-  // Quarter-mile physics curve: d = a*t^2 approximation (progress 0..100%)
+  // Quarter-mile physics curve
   const laneAProgress = Math.min(100, Math.pow(Math.min(raceElapsed, laneA.quarter) / laneA.quarter, 1.55) * 100);
   const laneBProgress = Math.min(100, Math.pow(Math.min(raceElapsed, laneB.quarter) / laneB.quarter, 1.55) * 100);
   const winnerName =
@@ -274,11 +447,8 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
         : laneB.name;
   const finishGap = Math.abs(laneA.quarter - laneB.quarter).toFixed(2);
 
-  // Use LINEUP_SHOWCASE ref to keep unused check happy or verify specs
-  void LINEUP_SHOWCASE;
-
   return (
-    <div className="space-y-20">
+    <div id="sound-simulator" className="space-y-20">
       {/* 1. Multi-Reel SRT Film Theater */}
       <section className="space-y-8">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-6 border-b border-white/10">
@@ -313,7 +483,6 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
           </div>
         </div>
 
-        {/* Main 16:9 Cinema Stage */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
           <div className="lg:col-span-9 relative bg-black border border-white/10 aspect-[16/9] overflow-hidden">
             <video
@@ -365,7 +534,6 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
             </div>
           </div>
 
-          {/* Right Reel Selector Strip */}
           <div className="lg:col-span-3 flex flex-col gap-2 max-h-[460px] overflow-y-auto pr-1">
             {SRT_REELS.map((reel, idx) => {
               const active = idx === activeReelIndex;
@@ -405,118 +573,241 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
         </div>
       </section>
 
-      {/* 2. Engine Acoustics Tachometer + Quarter-Mile Drag Simulator */}
+      {/* 2. Engine & Exhaust Sound Simulator Audio Deck + Drag Strip Comparator */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-        {/* Left: Live V8/V10 Acoustics Tachometer */}
-        <div className="lg:col-span-5 border border-white/10 bg-[#121215] srt-grid-bg p-7 flex flex-col justify-between gap-6">
-          <div>
-            <p className="text-xs font-medium text-[#E11D38]">Sound &amp; Telemetry</p>
-            <h3 className="mt-1 font-display text-3xl font-bold text-white leading-none">
-              Engine Bay Acoustics
-            </h3>
-            <p className="mt-2 text-xs text-zinc-400">
-              Start the synthesized powertrain and hold the throttle to hear supercharger whine
-              and exhaust sweep.
-            </p>
-
-            {/* Profile Selector */}
-            <div className="mt-5 grid grid-cols-3 gap-1 p-1 bg-black/50 border border-white/10">
-              {ENGINE_PROFILES.map((p) => {
-                const active = p.id === engineProfile;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => handleSelectProfile(p.id)}
-                    className={`py-2 px-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                      active ? 'bg-[#E11D38] text-white' : 'text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    {p.name}
-                  </button>
-                );
-              })}
+        {/* Left: Full Audio Player Sound Simulator */}
+        <div id="engine-audio-deck" className="lg:col-span-6 scroll-mt-24 border border-white/15 bg-[#121215] srt-grid-bg p-6 sm:p-7 flex flex-col justify-between gap-6">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+            <div>
+              <p className="text-xs font-medium text-[#E11D38]">Audio Simulator</p>
+              <h3 className="mt-1 font-display text-3xl sm:text-4xl font-bold text-white leading-none">
+                Engine &amp; Exhaust Sound Deck
+              </h3>
+              <p className="mt-2 text-xs text-zinc-400 max-w-md leading-relaxed">
+                Play automated dyno pulls with real-time Web Audio synthesis, scrub any point in
+                the run, or hold the throttle for redline.
+              </p>
+            </div>
+            <div className="text-left sm:text-right shrink-0 font-mono tabular-nums">
+              <p className="text-xs text-zinc-400">Peak SPL</p>
+              <p className="text-lg font-semibold text-white">{activeTrack.peakDb} dB</p>
             </div>
           </div>
 
-          {/* Crisp SVG Tachometer Dial */}
-          <div className="flex flex-col items-center justify-center py-2">
-            <div className="relative w-52 h-40">
-              <svg viewBox="0 0 200 150" className="w-full h-full overflow-visible">
-                {/* Background arc */}
-                <path
-                  d="M 28 128 A 80 80 0 1 1 172 128"
-                  fill="none"
-                  stroke="#27272A"
-                  strokeWidth="12"
-                  strokeLinecap="butt"
-                />
-                {/* Active RPM sweep */}
-                <path
-                  d="M 28 128 A 80 80 0 1 1 172 128"
-                  fill="none"
-                  stroke={rpmPct > 0.85 ? '#E11D38' : '#FAFAFA'}
-                  strokeWidth="12"
-                  strokeLinecap="butt"
-                  strokeDasharray={arcTotal}
-                  strokeDashoffset={arcOffset}
-                  style={{ transition: 'stroke-dashoffset 60ms linear, stroke 120ms ease' }}
-                />
-              </svg>
-              <div className="absolute inset-0 flex flex-col items-center justify-center pt-6">
-                <span className="font-mono text-3xl font-semibold text-white tabular-nums leading-none">
-                  {engineOn ? rpm.toLocaleString() : '0'}
-                </span>
-                <span className="text-[11px] font-mono text-zinc-400 mt-1">
-                  RPM · {profileObj.maxBoost > 0 ? `${currentBoost.toFixed(1)} PSI` : 'NA V10'}
-                </span>
+          {/* Track Selector Tabs */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {ENGINE_TRACKS.map((track, idx) => {
+              const active = idx === trackIndex;
+              return (
+                <button
+                  key={track.id}
+                  type="button"
+                  onClick={() => selectTrack(idx, isPlayingAudio)}
+                  className={`p-3 border text-left transition-colors cursor-pointer ${
+                    active
+                      ? 'border-[#E11D38] bg-[#E11D38]/15 text-white'
+                      : 'border-white/10 bg-black/40 text-zinc-400 hover:text-white hover:border-white/30'
+                  }`}
+                >
+                  <p className="text-xs font-semibold whitespace-nowrap truncate">{track.title}</p>
+                  <p className="text-[11px] font-mono tabular-nums text-zinc-400 mt-0.5">
+                    {track.horsepower.toLocaleString()} hp · {track.maxBoostPsi} PSI
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Live Tachometer + Real-Time Spectrum Analyzer */}
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-5 items-center bg-black/45 border border-white/10 p-4 sm:p-5">
+            <div className="sm:col-span-5 flex flex-col items-center">
+              <div className="relative w-44 h-32">
+                <svg viewBox="0 0 200 150" className="w-full h-full overflow-visible">
+                  <path
+                    d="M 28 128 A 80 80 0 1 1 172 128"
+                    fill="none"
+                    stroke="#27272A"
+                    strokeWidth="12"
+                    strokeLinecap="butt"
+                  />
+                  <path
+                    d="M 28 128 A 80 80 0 1 1 172 128"
+                    fill="none"
+                    stroke={rpmPct > 0.82 ? '#E11D38' : '#FAFAFA'}
+                    strokeWidth="12"
+                    strokeLinecap="butt"
+                    strokeDasharray={arcTotal}
+                    strokeDashoffset={arcOffset}
+                    style={{ transition: 'stroke-dashoffset 55ms linear, stroke 120ms ease' }}
+                  />
+                </svg>
+                <div className="absolute inset-0 flex flex-col items-center justify-center pt-5">
+                  <span className="font-mono text-2xl font-semibold text-white tabular-nums leading-none">
+                    {isPlayingAudio ? telemetry.rpm.toLocaleString() : '0'}
+                  </span>
+                  <span className="text-[11px] font-mono text-zinc-400 mt-1 tabular-nums">
+                    RPM · Gear {isPlayingAudio ? telemetry.gear : 'N'}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-3 text-[11px] font-mono text-zinc-300 tabular-nums mt-1">
+                <span>{telemetry.boostPsi.toFixed(1)} PSI</span>
+                <span aria-hidden="true">·</span>
+                <span>{isPlayingAudio ? `${telemetry.decibels} dB` : '-- dB'}</span>
               </div>
             </div>
-            <p className="text-xs text-zinc-400 mt-1">{profileObj.spec}</p>
+
+            <div className="sm:col-span-7 space-y-2.5">
+              <div className="flex items-baseline justify-between gap-2">
+                <p className="text-xs font-semibold text-white">{activeTrack.engineSpec}</p>
+                <p className="text-[11px] font-mono text-[#E11D38] whitespace-nowrap">
+                  {isPlayingAudio ? telemetry.phaseLabel : 'Ready to Play'}
+                </p>
+              </div>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">{activeTrack.description}</p>
+              <canvas
+                ref={canvasRef}
+                width={320}
+                height={68}
+                className="w-full h-[68px] bg-[#09090B] border border-white/10"
+                aria-label="Live engine exhaust audio frequency spectrum"
+              />
+            </div>
           </div>
 
-          {/* Ignition + Throttle Buttons */}
-          <div className="grid grid-cols-2 gap-3">
+          {/* Seek Scrubber & Timestamps */}
+          <div className="space-y-1.5">
+            <input
+              type="range"
+              min={0}
+              max={activeTrack.durationSec}
+              step={0.1}
+              value={trackTime}
+              onChange={(e) => handleSeek(Number(e.target.value))}
+              className="w-full dodge-slider cursor-pointer"
+              aria-label="Scrub engine audio playback position"
+            />
+            <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400 tabular-nums">
+              <span>{formatAudioTime(trackTime)}</span>
+              <span>{activeTrack.title}</span>
+              <span>{formatAudioTime(activeTrack.durationSec)}</span>
+            </div>
+          </div>
+
+          {/* Complete Audio Player Transport Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => selectTrack(trackIndex - 1, isPlayingAudio)}
+                className="w-10 h-10 inline-flex items-center justify-center border border-white/20 text-zinc-200 hover:border-white hover:text-white transition-colors cursor-pointer"
+                aria-label="Previous engine track"
+              >
+                <SkipBack className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={togglePlayAudio}
+                className="inline-flex items-center gap-2 px-5 h-10 text-xs sm:text-sm font-semibold bg-[#E11D38] hover:bg-[#B9132B] text-white transition-colors cursor-pointer"
+                aria-label={isPlayingAudio ? 'Pause engine audio' : 'Play engine audio'}
+              >
+                {isPlayingAudio ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+                {isPlayingAudio ? 'Pause' : 'Play Audio'}
+              </button>
+              <button
+                type="button"
+                onClick={() => selectTrack(trackIndex + 1, isPlayingAudio)}
+                className="w-10 h-10 inline-flex items-center justify-center border border-white/20 text-zinc-200 hover:border-white hover:text-white transition-colors cursor-pointer"
+                aria-label="Next engine track"
+              >
+                <SkipForward className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsLooping((prev) => !prev)}
+                className={`w-10 h-10 inline-flex items-center justify-center border transition-colors cursor-pointer ${
+                  isLooping
+                    ? 'border-[#E11D38] text-[#E11D38] bg-[#E11D38]/10'
+                    : 'border-white/20 text-zinc-400 hover:text-white'
+                }`}
+                aria-label={isLooping ? 'Disable track loop' : 'Enable track loop'}
+                aria-pressed={isLooping}
+              >
+                <Repeat className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2.5 min-w-[140px]">
+              <button
+                type="button"
+                onClick={() => setIsMuted((prev) => !prev)}
+                className="w-9 h-9 inline-flex items-center justify-center text-zinc-300 hover:text-white cursor-pointer"
+                aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
+              >
+                {isMuted || volume === 0 ? (
+                  <VolumeX className="w-4 h-4 text-[#E11D38]" />
+                ) : (
+                  <Volume2 className="w-4 h-4" />
+                )}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={isMuted ? 0 : volume}
+                onChange={(e) => {
+                  const nextVol = Number(e.target.value);
+                  setVolume(nextVol);
+                  if (nextVol > 0 && isMuted) setIsMuted(false);
+                }}
+                className="w-24 dodge-slider cursor-pointer"
+                aria-label="Audio volume"
+              />
+            </div>
+          </div>
+
+          {/* Interactive Throttle & Exhaust Burst Row */}
+          <div className="grid grid-cols-2 gap-3 pt-2 border-t border-white/10">
             <button
               type="button"
-              onClick={toggleEngine}
-              className={`inline-flex items-center justify-center gap-2 py-3 px-4 text-xs sm:text-sm font-semibold border transition-colors cursor-pointer ${
-                engineOn
-                  ? 'border-white/30 bg-zinc-900 text-white hover:bg-zinc-800'
-                  : 'border-[#E11D38] bg-[#E11D38] text-white hover:bg-[#B9132B]'
-              }`}
-            >
-              {engineOn ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-              {engineOn ? 'Stop Engine' : 'Start Engine'}
-            </button>
-            <button
-              type="button"
-              disabled={!engineOn}
-              onMouseDown={() => setRevving(true)}
+              onMouseDown={() => {
+                if (!isPlayingAudio) togglePlayAudio();
+                setRevving(true);
+              }}
               onMouseUp={() => setRevving(false)}
               onMouseLeave={() => setRevving(false)}
-              onTouchStart={() => setRevving(true)}
+              onTouchStart={() => {
+                if (!isPlayingAudio) togglePlayAudio();
+                setRevving(true);
+              }}
               onTouchEnd={() => setRevving(false)}
-              className={`inline-flex items-center justify-center gap-2 py-3 px-4 text-xs sm:text-sm font-semibold border transition-colors select-none ${
-                engineOn
-                  ? revving
-                    ? 'border-[#E11D38] bg-[#E11D38] text-white cursor-pointer'
-                    : 'border-white bg-white text-[#09090B] hover:bg-zinc-200 cursor-pointer'
-                  : 'border-zinc-800 bg-zinc-900 text-zinc-600 cursor-not-allowed'
+              className={`inline-flex items-center justify-center gap-2 py-2.5 px-4 text-xs font-semibold border transition-colors select-none cursor-pointer ${
+                revving
+                  ? 'border-[#E11D38] bg-[#E11D38] text-white'
+                  : 'border-white/30 bg-white/5 text-white hover:bg-white hover:text-[#09090B]'
               }`}
             >
               <Gauge className="w-4 h-4" />
-              {revving ? 'Full Throttle' : 'Hold to Rev'}
+              {revving ? 'Holding Redline' : 'Hold to Rev'}
+            </button>
+            <button
+              type="button"
+              onClick={handleTriggerLaunchCrack}
+              className="inline-flex items-center justify-center gap-2 py-2.5 px-4 text-xs font-semibold border border-white/20 text-zinc-200 hover:border-[#E11D38] hover:text-white transition-colors cursor-pointer"
+            >
+              <Flame className="w-4 h-4 text-[#E11D38]" />
+              Exhaust Bark
             </button>
           </div>
         </div>
 
         {/* Right: Quarter-Mile Head-to-Head Drag Strip Comparator */}
-        <div className="lg:col-span-7 border border-white/10 bg-[#121215] p-7 flex flex-col justify-between gap-6">
+        <div className="lg:col-span-6 border border-white/10 bg-[#121215] p-6 sm:p-7 flex flex-col justify-between gap-6">
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
             <div>
               <p className="text-xs font-medium text-[#E11D38]">Drag Strip Telemetry</p>
-              <h3 className="mt-1 font-display text-3xl font-bold text-white leading-none">
+              <h3 className="mt-1 font-display text-3xl sm:text-4xl font-bold text-white leading-none">
                 Quarter-Mile Launch Comparator
               </h3>
               <p className="mt-2 text-xs text-zinc-400">
@@ -547,7 +838,6 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
             </div>
           </div>
 
-          {/* Model Selectors */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label htmlFor="lane-a-select" className="block text-xs text-zinc-400 mb-1.5">
@@ -595,7 +885,6 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
             </div>
           </div>
 
-          {/* Two Live Quarter-Mile Lanes */}
           <div className="space-y-6 pt-2">
             {[
               { car: laneA, progress: laneAProgress, label: 'Left Lane' },
@@ -643,7 +932,6 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
             })}
           </div>
 
-          {/* Result Footer */}
           <div className="pt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs font-mono tabular-nums">
             <span className="text-zinc-400">Distance: 1,320 ft (1/4 Mile)</span>
             {raceFinished ? (
@@ -651,9 +939,7 @@ export function PerformanceLab({ onOpenConfigurator }: PerformanceLabProps) {
                 Winner: {winnerName} ({finishGap} s margin)
               </span>
             ) : (
-              <span className="text-zinc-400">
-                Clock: {raceElapsed.toFixed(2)} s
-              </span>
+              <span className="text-zinc-400">Clock: {raceElapsed.toFixed(2)} s</span>
             )}
           </div>
         </div>

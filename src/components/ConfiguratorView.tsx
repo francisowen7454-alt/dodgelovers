@@ -3,6 +3,8 @@ import { ArrowRight, Bookmark, Check, RotateCcw } from 'lucide-react';
 import { VEHICLE_FAMILIES } from '../data/dodgeCatalog';
 import type { SavedBuild, VehicleFamily } from '../types/dodge';
 import { formatCurrency, formatNumber, quickMonthlyEstimate } from '../utils/finance';
+import { Vehicle360Viewer } from './Vehicle360Viewer';
+import { CALIPER_COLORS, WHEEL_FINISHES, WheelGraphic } from './WheelPreviewer';
 
 export interface ActiveConfigState {
   familyId: VehicleFamily;
@@ -28,6 +30,8 @@ export function ConfiguratorView({
 }: ConfiguratorViewProps) {
   const [nickname, setNickname] = useState('');
   const [justSaved, setJustSaved] = useState(false);
+  const [wheelFinishId, setWheelFinishId] = useState('factory');
+  const [caliperId, setCaliperId] = useState('crimson');
 
   const family =
     VEHICLE_FAMILIES.find((f) => f.id === config.familyId) ?? VEHICLE_FAMILIES[0];
@@ -101,6 +105,8 @@ export function ConfiguratorView({
       packageIds: [],
     });
     setNickname('');
+    setWheelFinishId('factory');
+    setCaliperId('crimson');
     setJustSaved(false);
   };
 
@@ -118,7 +124,10 @@ export function ConfiguratorView({
       paintName: paint.name,
       paintHex: paint.hex,
       wheelId: wheel.id,
-      wheelName: wheel.name,
+      wheelName:
+        wheelFinishId === 'factory'
+          ? wheel.name
+          : `${wheel.name} (${WHEEL_FINISHES.find((f) => f.id === wheelFinishId)?.label ?? 'Custom'})`,
       interiorId: interior.id,
       interiorName: interior.name,
       packageIds: selectedPackages.map((p) => p.id),
@@ -192,16 +201,27 @@ export function ConfiguratorView({
               </div>
             </div>
 
-            {/* Crisp recessed studio bay so car paint pops authentically */}
-            <div className="bg-[#F4F4F5] px-4 py-8 sm:py-10 flex items-center justify-center aspect-[16/9]">
-              <img
-                key={paint.image}
-                src={paint.image}
-                alt={`${family.name} ${trim.name} in ${paint.name}`}
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-contain transition-opacity duration-300 ease-out"
-              />
-            </div>
+            {/* Interactive 360-Degree Turntable, Wheel Close-Up & Color Gallery */}
+            <Vehicle360Viewer
+              vehicleName={`${family.name} ${trim.name}`}
+              paint={paint}
+              allPaints={family.paints}
+              wheel={wheel}
+              wheelFinishId={wheelFinishId}
+              caliperId={caliperId}
+              onSelectPaint={(paintId) => {
+                onChangeConfig({ ...config, paintId });
+                setJustSaved(false);
+              }}
+              onChangeWheelFinish={(id) => {
+                setWheelFinishId(id);
+                setJustSaved(false);
+              }}
+              onChangeCaliper={(id) => {
+                setCaliperId(id);
+                setJustSaved(false);
+              }}
+            />
 
             {/* Spec readout row */}
             <div className="grid grid-cols-2 sm:grid-cols-4 border-t border-white/10 bg-[#121215] divide-y sm:divide-y-0 sm:divide-x divide-white/10">
@@ -386,10 +406,19 @@ export function ConfiguratorView({
 
           {/* 03. Wheels */}
           <section className="space-y-3 pt-6 border-t border-white/10">
-            <h2 className="font-display text-2xl font-bold text-white">03. Wheel Fitment</h2>
+            <div className="flex items-baseline justify-between gap-2">
+              <h2 className="font-display text-2xl font-bold text-white">03. Wheel Fitment</h2>
+              <span className="text-xs text-zinc-400">
+                {WHEEL_FINISHES.find((f) => f.id === wheelFinishId)?.label ?? 'Factory Spec'}
+              </span>
+            </div>
             <div className="space-y-2.5">
               {family.wheels.map((item) => {
                 const active = item.id === wheel.id;
+                const activeFin =
+                  WHEEL_FINISHES.find((f) => f.id === wheelFinishId) ?? WHEEL_FINISHES[0];
+                const activeCal =
+                  CALIPER_COLORS.find((c) => c.id === caliperId) ?? CALIPER_COLORS[0];
                 return (
                   <button
                     key={item.id}
@@ -398,18 +427,26 @@ export function ConfiguratorView({
                       onChangeConfig({ ...config, wheelId: item.id });
                       setJustSaved(false);
                     }}
-                    className={`w-full flex items-center justify-between gap-4 p-4 border text-left transition-colors cursor-pointer ${
+                    className={`w-full flex items-center justify-between gap-4 p-3.5 border text-left transition-colors cursor-pointer ${
                       active
                         ? 'border-[#E11D38] bg-[#1A1A1F]'
                         : 'border-white/10 bg-[#121215] hover:border-white/30'
                     }`}
                   >
-                    <div>
-                      <p className="text-sm font-semibold text-white">{item.name}</p>
-                      <p className="text-xs text-zinc-400 mt-0.5">
-                        {item.size} · {item.note}
-                        {item.weightDelta !== 0 ? ` (${item.weightDelta} lb)` : ''}
-                      </p>
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <WheelGraphic
+                        wheelId={item.id}
+                        finish={activeFin}
+                        caliperHex={activeCal.hex}
+                        size={52}
+                      />
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-white truncate">{item.name}</p>
+                        <p className="text-xs text-zinc-400 mt-0.5">
+                          {item.size} · {item.note}
+                          {item.weightDelta !== 0 ? ` (${item.weightDelta} lb)` : ''}
+                        </p>
+                      </div>
                     </div>
                     <p className="font-mono text-sm font-semibold text-white tabular-nums shrink-0">
                       {item.price === 0 ? 'Included' : `+${formatCurrency(item.price)}`}
