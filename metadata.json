@@ -1,0 +1,6 @@
+{
+  "name": "Dodge Performance Showroom",
+  "description": "Explore the Dodge muscle car lineup, configure custom Challenger, Charger, Viper, and Durango SRT builds, and calculate financing, trade-in, and lease payments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
